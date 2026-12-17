@@ -65,13 +65,24 @@ TEXT_RE = re.compile(r'"text":"((?:[^"\\]|\\.)*)"')
 EXPANDED_RE = re.compile(r'"expanded_url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"url":"((?:[^"\\]|\\.)*)"')
 
 
+def _append_private(path: str, text: str) -> None:
+    # Debug files default to fixed /tmp names; O_NOFOLLOW + 0600 so a
+    # pre-planted symlink cannot redirect the write (2026-12-17 review).
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    # 0o600 above only applies at creation; tighten a pre-existing file too.
+    # Deliberate even for a user-set X_THREAD_LOG path: debug logs are meant
+    # to be private (2026-12-17 review round 2).
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def dlog(line: str) -> None:
     if os.environ.get("X_THREAD_DEBUG") != "1":
         return
     path = os.environ.get("X_THREAD_LOG", "/tmp/x-thread.log")
     try:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
+        _append_private(path, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
     except OSError:
         pass
 
@@ -151,12 +162,17 @@ def _directnet():
     return _dn
 
 
+class ResponseTooLarge(Exception):
+    pass
+
+
 class KeepAliveHTTPS:
     """One reusable HTTPS connection to a single host, proxy-aware."""
 
-    def __init__(self, host: str, timeout: float):
+    def __init__(self, host: str, timeout: float, max_bytes: int):
         self.host = host
         self.timeout = timeout
+        self.max_bytes = max_bytes
         self.conn = None
 
     def _open(self):
@@ -172,6 +188,14 @@ class KeepAliveHTTPS:
             proxy = proxies.get("https") or proxies.get("http")
         if proxy:
             pu = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+            if pu.scheme not in ("http", ""):
+                # Only plain HTTP CONNECT proxies are supported; never
+                # silently speak cleartext CONNECT (or send proxy
+                # credentials) to an endpoint configured for TLS.
+                raise RuntimeError(
+                    f"unsupported proxy scheme {pu.scheme!r}: "
+                    "only http CONNECT proxies are supported"
+                )
             conn = http.client.HTTPSConnection(
                 pu.hostname, pu.port or 80, timeout=self.timeout
             )
@@ -226,11 +250,27 @@ class KeepAliveHTTPS:
                     self._open()
                 self.conn.request("GET", path, headers=headers)
                 res = self.conn.getresponse()
-                body = res.read()
-                out = (res.status, res.headers, body)
+                # Chunked read with a hard cap: a hostile or broken
+                # upstream must not exhaust memory (2026-12-17 review).
+                chunks = []
+                total = 0
+                while True:
+                    chunk = res.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self.max_bytes:
+                        self.close()
+                        raise ResponseTooLarge(
+                            f"{self.host} response exceeds {self.max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                out = (res.status, res.headers, b"".join(chunks))
                 if res.will_close:
                     self.close()
                 return out
+            except ResponseTooLarge:
+                raise
             except Exception:
                 self.close()
                 if attempt == 1:
@@ -238,9 +278,9 @@ class KeepAliveHTTPS:
         raise RuntimeError("unreachable")
 
 
-SYND_CLIENT = KeepAliveHTTPS(CDN_HOST, SYND_TIMEOUT)
-PAGE_CLIENT = KeepAliveHTTPS("x.com", PAGE_TIMEOUT)
-MEDIA_CLIENT = KeepAliveHTTPS("pbs.twimg.com", 60)
+SYND_CLIENT = KeepAliveHTTPS(CDN_HOST, SYND_TIMEOUT, 16 * 1024 * 1024)
+PAGE_CLIENT = KeepAliveHTTPS("x.com", PAGE_TIMEOUT, 32 * 1024 * 1024)
+MEDIA_CLIENT = KeepAliveHTTPS("pbs.twimg.com", 60, 20 * 1024 * 1024)
 
 MEDIA_ENABLED = False
 MEDIA_DIR = os.path.expanduser("~/workspace/x-thread-media")
@@ -281,7 +321,7 @@ class Syndication:
         if (
             not isinstance(data, dict)
             or not isinstance(data.get("id_str"), str)
-            or not data["id_str"].isdigit()
+            or not re.fullmatch(r"[0-9]+", data["id_str"])
         ):
             return None
         return data
@@ -334,6 +374,14 @@ class Unavailable(Exception):
 
 def fetch_page(post_id: str, author: str) -> str:
     """Fetch the unauthenticated x.com status page HTML, or '' on failure."""
+    # author comes from the payload's screen_name; validate before splicing
+    # into the path so a crafted value cannot confuse the same-host route
+    # (2026-12-17 review round 2). The "?" fallback author lands here too
+    # and degrades to '' as a failed fetch would.
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", author or "") or not re.fullmatch(
+        r"[0-9]+", post_id or ""
+    ):
+        return ""
     path = f"/{author}/status/{post_id}"
     try:
         status, headers, body = PAGE_CLIENT.get(
@@ -395,11 +443,15 @@ def photos_of(j) -> list:
 
 
 def expand_links(text: str, links: list) -> str:
-    out = text
-    for link in sorted(links, key=lambda l: -len(l["tco"])):
-        if link["tco"] in out:
-            out = out.replace(link["tco"], link["url"])
-    return out
+    # Single-pass substitution so an expanded URL that happens to contain
+    # another t.co string is never re-replaced (2026-12-17 review).
+    mapping = {link["tco"]: link["url"] for link in links if link.get("tco")}
+    if not mapping:
+        return text
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
+    )
+    return pattern.sub(lambda m: mapping[m.group(0)], text)
 
 
 def to_tweet(j) -> dict:
@@ -850,7 +902,11 @@ def build(start_id: str) -> Thread:
     order = list(info.keys())
     done = set()
     i = 0
-    while i < len(order):
+    # Cap refetches so a deep/wide quote chain cannot amplify into an
+    # unbounded number of requests (2026-12-17 review). Quotes beyond
+    # the cap keep the text already embedded in the parent payload.
+    max_quotes = 30
+    while i < len(order) and len(done) < max_quotes:
         qid = order[i]
         i += 1
         if qid in done:
@@ -904,6 +960,10 @@ def build(start_id: str) -> Thread:
 
 
 def _media_path(post_id: str, index: int, url: str) -> str:
+    # Local hardening (2026-12-17 audit): never let a payload-supplied ID
+    # escape MEDIA_DIR via path separators.
+    if not re.fullmatch(r"[0-9]+", str(post_id)):
+        post_id = re.sub(r"[^0-9A-Za-z_-]", "_", str(post_id)) or "unknown"
     ext = os.path.splitext(urlparse(url).path)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         ext = ".jpg"
@@ -1220,8 +1280,9 @@ def main(argv=None) -> int:
         if os.environ.get("X_THREAD_DEBUG") == "1":
             path = os.environ.get("X_THREAD_RENDER", "/tmp/x-thread-render.txt")
             try:
-                with open(path, "a", encoding="utf-8") as fh:
-                    fh.write(f"\n########## start={start_id} ##########\n{digest}\n")
+                _append_private(
+                    path, f"\n########## start={start_id} ##########\n{digest}\n"
+                )
             except OSError:
                 pass
     return 0
